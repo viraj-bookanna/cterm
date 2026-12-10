@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+import time
 
 import requests
 import websocket
@@ -12,8 +13,9 @@ from . import __version__
 from .auth import ColabAuth
 from .bridge import ColabTtyBridge
 from .client import ColabClient
+from .constants import MAX_RECONNECT_ATTEMPTS, RECONNECT_BACKOFF_SECONDS
 from .runtime import RuntimeManager, server_id_of
-from .utils import err, log
+from .utils import err, log, set_quiet
 
 
 # ---------------------------------------------------------------------------
@@ -86,10 +88,14 @@ def _resolve_runtime(
 # ---------------------------------------------------------------------------
 
 def cmd_connect(args: argparse.Namespace) -> int:
-    print("=" * 60)
-    print("  cterm: Colab terminal on your machine")
-    print("=" * 60)
-    print()
+    # --self is a tmux-like reconnect: drop the banner/chatter; err() still prints.
+    if args.self_keep_alive:
+        set_quiet(True)
+    else:
+        print("=" * 60)
+        print("  cterm: Colab terminal on your machine")
+        print("=" * 60)
+        print()
 
     client = _make_client(
         force_reauth=args.reauth,
@@ -129,20 +135,41 @@ def cmd_connect(args: argparse.Namespace) -> int:
         "clear\r",
     ]
 
-    bridge = ColabTtyBridge(client, startup_cmds=startup)
+    # attempt 0 is the initial connect; 1..MAX are capped reconnects. Only
+    # transport drops loop; a clean `exit`/Ctrl-D/Ctrl-C breaks out right away.
     try:
-        try:
-            bridge.connect()
-        except (websocket.WebSocketException, OSError, RuntimeError) as exc:
-            err(f"Could not connect to Colab TTY: {exc}")
-            err("The runtime may still be starting up - try again shortly.")
-            return 1
+        for attempt in range(MAX_RECONNECT_ATTEMPTS + 1):
+            if attempt > 0:
+                log(
+                    f"Connection dropped. Reconnecting in {RECONNECT_BACKOFF_SECONDS}s "
+                    f"(attempt {attempt}/{MAX_RECONNECT_ATTEMPTS})... (Ctrl-C to abort)"
+                )
+                time.sleep(RECONNECT_BACKOFF_SECONDS)
+                client.refresh_proxy_token(server_id)
 
-        try:
-            bridge.run()
-        except (websocket.WebSocketException, OSError) as exc:
-            err(f"Terminal session ended: {exc}")
-            return 1
+            bridge = ColabTtyBridge(
+                client,
+                startup_cmds=startup if attempt == 0 else [],
+            )
+            try:
+                bridge.connect()
+            except (websocket.WebSocketException, OSError, RuntimeError) as exc:
+                if attempt == 0:
+                    err(f"Could not connect to Colab TTY: {exc}")
+                    err("The runtime may still be starting up - try again shortly.")
+                    return 1
+                err(f"Reconnect failed: {exc}")
+                continue
+
+            try:
+                bridge.run()
+            except (websocket.WebSocketException, OSError):
+                bridge.exit_reason = "dropped"
+
+            if bridge.exit_reason != "dropped":
+                break
+        else:
+            err(f"Giving up after {MAX_RECONNECT_ATTEMPTS} reconnect attempts.")
     finally:
         if local_keep_alive:
             runtime.stop_keep_alive()
@@ -160,12 +187,9 @@ def cmd_connect(args: argparse.Namespace) -> int:
 def _should_rm_on_exit(args: argparse.Namespace) -> bool:
     """Return True if the runtime should be deleted when this command exits.
 
-    New default: keep the runtime (an accidental disconnect must not destroy
-    work). Opt-in via --rm. The legacy --keep flag is accepted silently so
-    old aliases/scripts keep working, but has no effect under the new default.
+    Default: keep the runtime (an accidental disconnect must not destroy work).
+    Opt-in with --rm.
     """
-    if getattr(args, "keep", False):
-        log("--keep is deprecated and now the default; ignoring. Use --rm to opt in to auto-delete.")
     return bool(getattr(args, "rm_on_exit", False))
 
 
@@ -342,7 +366,7 @@ def cmd_ssh(args: argparse.Namespace) -> int:
         force_reauth=getattr(args, "reauth", False),
         no_browser=_browser_pref(args),
     )
-    runtime, _ = _resolve_runtime(
+    runtime, server_id = _resolve_runtime(
         client,
         force_new=getattr(args, "new", False),
         variant=getattr(args, "variant", None),
@@ -358,6 +382,7 @@ def cmd_ssh(args: argparse.Namespace) -> int:
     try:
         rc = run_ssh(
             client=client,
+            server_id=server_id,
             local_port=getattr(args, "port", 2222),
             extra_ssh_args=extra,
         )
@@ -451,12 +476,6 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         dest="rm_on_exit",
         help="Delete the runtime when this session exits (opt-in; default is to keep).",
-    )
-    # Legacy no-op for backward compatibility (prints a deprecation note at exit).
-    p_connect.add_argument(
-        "--keep",
-        action="store_true",
-        help=argparse.SUPPRESS,
     )
     p_connect.add_argument(
         "--new",
@@ -619,12 +638,6 @@ def _build_parser() -> argparse.ArgumentParser:
         dest="rm_on_exit",
         help="Delete the runtime when the SSH session ends (opt-in; default is to keep).",
     )
-    # Legacy no-op for backward compatibility.
-    p_ssh.add_argument(
-        "--keep",
-        action="store_true",
-        help=argparse.SUPPRESS,
-    )
     p_ssh.add_argument("--reauth", action="store_true", help=argparse.SUPPRESS)
     _add_runtime_type_flags(p_ssh)
     _add_browser_flags(p_ssh)
@@ -634,7 +647,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 _COMMANDS = {
-    "connect", "types", "list", "kill", "logout", "keep-alive",
+    "connect", "types", "list", "kill", "logout",
     "stats", "push", "pull", "drive", "proxy", "ssh",
 }
 _TOP_LEVEL = {"-h", "--help", "--version"}

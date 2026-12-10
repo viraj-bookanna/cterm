@@ -25,7 +25,7 @@ python -m colab_shell
 
 ```bash
 cterm                  # connect to a runtime terminal (default)
-cterm connect          # same as above - runtime SURVIVES disconnect (new default)
+cterm connect          # same as above - runtime survives disconnect
 cterm connect --rm     # delete the runtime when this session exits (opt-in)
 cterm connect --new    # allocate a fresh runtime even if one exists
 cterm connect --reauth # force a fresh Google sign-in
@@ -81,9 +81,14 @@ cterm --version        # show version and exit
 - **Persistence by default:** disconnecting (including an accidental network
   drop) leaves the runtime running - your work is not destroyed. Pass `--rm`
   to opt in to auto-delete on exit, or use `cterm kill` later to release the
-  runtime explicitly. The old `--keep` flag is accepted for backward
-  compatibility but is now a no-op (it's the default behavior).
-- **Robust disconnect:** if the network drops, the session ends cleanly.
+  runtime explicitly.
+- **Auto-reconnect on drops:** on a transport-level failure (network blip,
+  WebSocket error) cterm reopens the session automatically — up to 5 tries,
+  3 s apart. A clean `exit` / Ctrl-D in the remote shell, or Ctrl-C locally,
+  is treated as deliberate and is **not** retried. Ctrl-C during the
+  reconnect wait aborts. `cterm ssh` behaves the same way when the tunnel
+  drops (the ssh session itself is re-launched; in-flight shell state is lost
+  because OpenSSH has no session resume).
 - **Credential cache:** tokens are stored in `~/.cterm/token.json` with
   restricted permissions (mode `0600`) and refreshed automatically. Use
   `cterm logout` to clear them.
@@ -198,7 +203,12 @@ daemon's PID file appears on the VM before returning, and it reuses an
 existing daemon if one is already running - so repeating the command does
 not stack duplicate pingers.
 
-Because the new default is to leave the runtime running on disconnect,
+`--self` also runs in **quiet mode**: the usual banner, `[*] Authenticated`,
+keep-alive, and connect/disconnect chatter are suppressed so re-running
+`cterm --self` feels like reattaching to a tmux session. Errors still print
+to stderr via `[!]` so real problems stay visible.
+
+Because the default is to leave the runtime running on disconnect,
 `--self` no longer needs to be combined with any other flag. If for some
 reason you want the runtime deleted when this specific session exits, pair
 it with `--rm`:
@@ -280,7 +290,7 @@ cterm ssh -N -R 9000:localhost:9000  # reverse tunnel back to your machine
 cterm ssh -v                         # verbose SSH debug output
 
 # allocate a GPU runtime and forward a Gradio port
-cterm --new --keep --variant GPU ssh -N -L 7860:localhost:7860
+cterm --new --variant GPU ssh -N -L 7860:localhost:7860
 ```
 
 Any arguments after the known `cterm` flags are forwarded verbatim to the
@@ -294,7 +304,7 @@ always prepended, so standard SSH options and forwarding rules work as-is.
 |------|---------|-------------|
 | `--port PORT` | `2222` | Local TCP port for the SSH tunnel. |
 | `--new` | off | Allocate a fresh runtime even if one already exists. |
-| `--keep` | off | Do not delete the runtime when the session ends. |
+| `--rm` | off | Delete the runtime when the SSH session ends (default is to keep). |
 | `--variant` / `--accelerator` | CPU | Same as `cterm connect`. |
 
 **Caveats:** experimental; the base64-framed tunnel adds latency compared with

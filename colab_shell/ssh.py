@@ -19,7 +19,9 @@ Flow
 4. Open a PtyTunnel data channel; agent polls 127.0.0.1:22 until sshd is up.
 5. Bind a local TCP listener; forward connections through the mux tunnel.
 6. Auto-launch the local ``ssh`` client into an interactive shell.
-7. On exit, tear down the tunnel (runtime deleted unless --keep was passed).
+7. If the tunnel drops while ssh is running, reopen it and relaunch ssh
+   (up to ``MAX_RECONNECT_ATTEMPTS``). Clean ssh exits are not retried.
+8. On exit, tear down the tunnel (runtime kept by default; pass --rm to delete).
 
 Notes
 -----
@@ -39,6 +41,7 @@ import threading
 import time
 
 from .client import ColabClient
+from .constants import MAX_RECONNECT_ATTEMPTS, RECONNECT_BACKOFF_SECONDS
 from .tunnel import PtyTunnel, handle_local_conn, require_proxy, run_script_in_terminal, upload_agent, upload_file
 from .utils import err, log
 
@@ -166,6 +169,7 @@ def _find_ssh() -> str | None:
 
 def run_ssh(
     client: ColabClient,
+    server_id: str,
     local_port: int = 2222,
     sshd_wait: int = 60,
     extra_ssh_args: list[str] | None = None,
@@ -222,119 +226,137 @@ def run_ssh(
     if not run_script_in_terminal(client, _SSHD_SETUP_REMOTE, "sshd"):
         return 1
 
-    # 4. Bind local listener before opening the tunnel so the port is ready
-    #    the moment the ssh client tries to connect.
-    server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    server_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    try:
-        server_sock.bind(("127.0.0.1", local_port))
-    except OSError as exc:
-        err(f"Cannot bind to 127.0.0.1:{local_port}: {exc}")
-        return 1
-    server_sock.listen(4)
-    server_sock.settimeout(0.5)
-
-    stop_event = threading.Event()
-
-    def _on_dead() -> None:
-        stop_event.set()
-        try:
-            server_sock.close()
-        except OSError:
-            pass
-
-    # 5. Open the data channel; agent polls port 22 until sshd is ready.
-    tunnel = PtyTunnel(
-        client,
-        target_port=22,
-        ready_timeout=sshd_wait + 15,
-        agent_wait=sshd_wait,
-        label="ssh",
-        on_dead=_on_dead,
-    )
-    if not tunnel.open():
-        server_sock.close()
-        return 1
-
-    if tunnel.dead.is_set():
-        tunnel.close()
-        server_sock.close()
-        return 1
-
-    # 6. Accept thread: forward local connections through the mux tunnel.
-    def _accept_loop() -> None:
-        while not stop_event.is_set():
-            try:
-                conn, _ = server_sock.accept()
-            except socket.timeout:
-                continue
-            except OSError:
-                break
-            conn.settimeout(None)
-            threading.Thread(
-                target=handle_local_conn, args=(conn, tunnel), daemon=True
-            ).start()
-
-    threading.Thread(target=_accept_loop, daemon=True).start()
-
-    # 7. Resolve the private key to hand to the ssh client and launch it.
-    #    Reused local keys are used in place; a generated key is written to a
-    #    temp file (and removed afterwards).
+    # 4. Resolve the private key to hand to the ssh client. Reused local keys
+    #    are used in place; a generated key is written to a temp file.
     null_dev = "NUL" if os.name == "nt" else "/dev/null"
     tmp_key: str | None = None
+    if local_key_path:
+        key_path = local_key_path
+    else:
+        with tempfile.NamedTemporaryFile(
+            mode="wb", suffix=".pem", delete=False
+        ) as f:
+            f.write(priv_bytes or b"")
+            tmp_key = f.name
+        if os.name != "nt":
+            os.chmod(tmp_key, 0o600)
+        key_path = tmp_key
+
+    extra = list(extra_ssh_args or [])
+
+    # Mandatory auth flags come first so they cannot be overridden by accident.
+    # User-supplied options (extra) are inserted immediately before the host so
+    # that SSH sees them as option flags; any non-flag items (e.g. a remote
+    # command) should be placed last by the caller.
+    ssh_cmd = [
+        ssh_bin,
+        "-p", str(local_port),
+        "-i", key_path,
+        "-o", "StrictHostKeyChecking=no",
+        "-o", f"UserKnownHostsFile={null_dev}",
+        "-o", "PubkeyAuthentication=yes",
+        "-o", "PreferredAuthentications=publickey",
+        "-o", "IdentitiesOnly=yes",
+        *extra,
+        "root@127.0.0.1",
+    ]
+
     rc = 1
     try:
-        if local_key_path:
-            key_path = local_key_path
+        # attempt 0 is the initial session; 1..MAX are capped tunnel-drop
+        # reconnects. Snapshot tunnel.dead BEFORE our own close() runs — else
+        # the teardown's own _signal_dead masks a real drop as a clean exit.
+        for attempt in range(MAX_RECONNECT_ATTEMPTS + 1):
+            if attempt > 0:
+                log(
+                    f"Tunnel lost; reopening (attempt {attempt}/"
+                    f"{MAX_RECONNECT_ATTEMPTS})..."
+                )
+                time.sleep(RECONNECT_BACKOFF_SECONDS)
+                client.refresh_proxy_token(server_id)
+
+            server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            server_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                server_sock.bind(("127.0.0.1", local_port))
+            except OSError as exc:
+                err(f"Cannot bind to 127.0.0.1:{local_port}: {exc}")
+                return 1
+            server_sock.listen(4)
+            server_sock.settimeout(0.5)
+
+            stop_event = threading.Event()
+
+            def _on_dead() -> None:
+                stop_event.set()
+                try:
+                    server_sock.close()
+                except OSError:
+                    pass
+
+            tunnel = PtyTunnel(
+                client,
+                target_port=22,
+                ready_timeout=sshd_wait + 15,
+                agent_wait=sshd_wait,
+                label="ssh",
+                on_dead=_on_dead,
+            )
+            if not tunnel.open() or tunnel.dead.is_set():
+                tunnel.close()
+                server_sock.close()
+                if attempt == 0:
+                    return 1
+                continue  # transient open failure; next iteration retries
+
+            def _accept_loop() -> None:
+                while not stop_event.is_set():
+                    try:
+                        conn, _ = server_sock.accept()
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        break
+                    conn.settimeout(None)
+                    threading.Thread(
+                        target=handle_local_conn, args=(conn, tunnel), daemon=True
+                    ).start()
+
+            threading.Thread(target=_accept_loop, daemon=True).start()
+
+            if attempt == 0:
+                log(
+                    f"Opening SSH -> root@127.0.0.1 via tunnel on port {local_port}"
+                    + (f" (extra args: {extra})" if extra else "")
+                    + "..."
+                )
+            time.sleep(0.3)  # let accept thread settle
+
+            tunnel_died = False
+            try:
+                rc = subprocess.run(ssh_cmd).returncode
+            except FileNotFoundError:
+                err(f"SSH binary not found: {ssh_bin}")
+                rc = 1
+            except KeyboardInterrupt:
+                rc = 130
+            finally:
+                tunnel_died = tunnel.dead.is_set()
+                stop_event.set()
+                try:
+                    server_sock.close()
+                except OSError:
+                    pass
+                tunnel.close()
+
+            if rc in (0, 130):
+                break
+            if not tunnel_died:
+                break  # ssh errored with healthy tunnel → user issue
+            # else: transport drop → next iteration reopens
         else:
-            with tempfile.NamedTemporaryFile(
-                mode="wb", suffix=".pem", delete=False
-            ) as f:
-                f.write(priv_bytes or b"")
-                tmp_key = f.name
-            if os.name != "nt":
-                os.chmod(tmp_key, 0o600)
-            key_path = tmp_key
-
-        extra = list(extra_ssh_args or [])
-        log(
-            f"Opening SSH -> root@127.0.0.1 via tunnel on port {local_port}"
-            + (f" (extra args: {extra})" if extra else "")
-            + "..."
-        )
-        time.sleep(0.3)  # brief pause to let accept thread settle
-
-        # Mandatory auth flags come first so they cannot be overridden by accident.
-        # User-supplied options (extra) are inserted immediately before the host so
-        # that SSH sees them as option flags; any non-flag items (e.g. a remote
-        # command) should be placed last by the caller.
-        ssh_cmd = [
-            ssh_bin,
-            "-p", str(local_port),
-            "-i", key_path,
-            "-o", "StrictHostKeyChecking=no",
-            "-o", f"UserKnownHostsFile={null_dev}",
-            "-o", "PubkeyAuthentication=yes",
-            "-o", "PreferredAuthentications=publickey",
-            "-o", "IdentitiesOnly=yes",
-            *extra,
-            "root@127.0.0.1",
-        ]
-        try:
-            result = subprocess.run(ssh_cmd)
-            rc = result.returncode
-        except FileNotFoundError:
-            err(f"SSH binary not found: {ssh_bin}")
-            rc = 1
-    except KeyboardInterrupt:
-        rc = 130
+            err(f"Giving up after {MAX_RECONNECT_ATTEMPTS} reconnect attempts.")
     finally:
-        stop_event.set()
-        try:
-            server_sock.close()
-        except OSError:
-            pass
-        tunnel.close()
         if tmp_key and os.path.exists(tmp_key):
             try:
                 os.unlink(tmp_key)

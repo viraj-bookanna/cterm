@@ -8,7 +8,18 @@ import sys
 from .constants import XSS_PREFIX
 
 
+# Silences log() during --self so the session feels like a plain tty reconnect.
+_QUIET = False
+
+
+def set_quiet(enabled: bool) -> None:
+    global _QUIET
+    _QUIET = enabled
+
+
 def log(msg: str, end: str = "\n") -> None:
+    if _QUIET:
+        return
     print(f"[*] {msg}", end=end, flush=True)
 
 

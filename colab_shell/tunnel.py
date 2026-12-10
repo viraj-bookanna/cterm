@@ -436,11 +436,18 @@ class PtyTunnel:
 
     def _signal_dead(self) -> None:
         if not self.dead.is_set():
-            err(
-                f"[{self._label}] Data-channel WebSocket closed. "
-                f"Re-run `cterm {self._label}` to reconnect."
-            )
+            err(f"[{self._label}] Data-channel WebSocket closed.")
             self.dead.set()
+            # Close every live per-connection socket so their peers (e.g. the
+            # local ssh client) get an immediate EOF instead of waiting on TCP
+            # keepalive for minutes. Without this, auto-reconnect is useless.
+            with self._conns_lock:
+                for sock in list(self._conns.values()):
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+                self._conns.clear()
             if self._on_dead:
                 self._on_dead()
 

@@ -48,6 +48,12 @@ class ColabTtyBridge:
         # Commands sent to the remote shell after the session is ready.
         # Fired 1.5 s after the recv loop starts so the shell prompt is up.
         self._startup_cmds: list[str] = startup_cmds or []
+        # How the session ended, so the caller can decide whether to reconnect:
+        # "clean"       — remote closed gracefully (user typed exit, Ctrl-D, etc.)
+        # "interrupted" — local Ctrl-C / EOF (user wants out)
+        # "dropped"     — transport error (network blip, server crash) → reconnect
+        # Default to "clean" so unknown paths never auto-reconnect and annoy the user.
+        self.exit_reason: str = "clean"
 
     def connect(self) -> None:
         if not self.client.proxy_url:
@@ -102,14 +108,22 @@ class ColabTtyBridge:
             try:
                 raw = self.ws.recv()
                 if not raw:
+                    # Empty frame = graceful close handshake from the server
+                    # (the remote shell exited; pty tore down the websocket).
+                    self.exit_reason = "clean"
                     break
                 msg = json.loads(raw)
                 if "data" in msg:
                     sys.stdout.write(msg["data"])
                     sys.stdout.flush()
             except websocket.WebSocketConnectionClosedException:
+                # Trust the close code: 1000 is a clean exit; anything else
+                # (or no code at all) is a transport-level drop worth retrying.
+                code = getattr(self.ws, "close_status_code", None)
+                self.exit_reason = "clean" if code == 1000 else "dropped"
                 break
             except (json.JSONDecodeError, OSError):
+                self.exit_reason = "dropped"
                 break
         self.running = False
 
@@ -171,12 +185,13 @@ class ColabTtyBridge:
                     text = decoder.decode(data)
                     self._send_stdin(text)
         except (KeyboardInterrupt, EOFError):
-            pass
+            self.exit_reason = "interrupted"
         finally:
             self.running = False
             restore()
             self._close_ws()
-            print("\n[*] Disconnected from Colab terminal.")
+            if self.exit_reason != "dropped":
+                log("Disconnected from Colab terminal.")
 
     def _run_windows(self) -> None:
         import ctypes  # noqa: PLC0415
@@ -268,13 +283,14 @@ class ColabTtyBridge:
                 else:
                     time.sleep(0.01)
         except EOFError:
-            pass
+            self.exit_reason = "interrupted"
         finally:
             if have_mode:
                 kernel32.SetConsoleMode(h_in, old_mode.value)
             self.running = False
             self._close_ws()
-            print("\n[*] Disconnected from Colab terminal.")
+            if self.exit_reason != "dropped":
+                log("Disconnected from Colab terminal.")
 
     def _close_ws(self) -> None:
         if self.ws:

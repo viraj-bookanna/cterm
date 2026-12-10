@@ -45,3 +45,9 @@ PROXY_TOKEN_REFRESH_INTERVAL = 120
 # How often (seconds) the on-VM daemon lists assignments as another
 # activity signal. Jittered 0.7x..1.3x.
 ASSIGNMENTS_PING_INTERVAL = 180
+
+# Transport-drop reconnect policy: how many times to try reopening the
+# session after it was established, and how long to wait between tries.
+# Finite so a dead runtime or a long network outage doesn't loop forever.
+MAX_RECONNECT_ATTEMPTS = 5
+RECONNECT_BACKOFF_SECONDS = 3
