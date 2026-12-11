@@ -275,18 +275,29 @@ class ColabTtyBridge:
                         self._send_resize(*size)
 
                 if msvcrt.kbhit():
-                    ch = msvcrt.getwch()
-                    if ch == "\xe0":  # extended key prefix (arrows, nav)
-                        seq = EXT_KEYS.get(msvcrt.getwch())
-                        if seq:
-                            self._send_stdin(seq)
-                        continue
-                    if ch == "\x00":  # function-key prefix
-                        seq = FN_KEYS.get(msvcrt.getwch())
-                        if seq:
-                            self._send_stdin(seq)
-                        continue
-                    self._send_stdin(ch)
+                    # Drain everything currently queued into ONE batch so the
+                    # _send_stdin response filter sees whole escape sequences.
+                    # Per-char forwarding would send "\x1b", "[", ">", "6"…
+                    # separately and the regex would never match the burst.
+                    buf: list[str] = []
+                    drained = 0
+                    while msvcrt.kbhit() and drained < 4096:
+                        ch = msvcrt.getwch()
+                        drained += 1
+                        if ch == "\xe0":  # extended key prefix (arrows, nav)
+                            seq = EXT_KEYS.get(msvcrt.getwch())
+                            drained += 1
+                            if seq:
+                                buf.append(seq)
+                        elif ch == "\x00":  # function-key prefix
+                            seq = FN_KEYS.get(msvcrt.getwch())
+                            drained += 1
+                            if seq:
+                                buf.append(seq)
+                        else:
+                            buf.append(ch)
+                    if buf:
+                        self._send_stdin("".join(buf))
                 else:
                     time.sleep(0.01)
         except EOFError:
