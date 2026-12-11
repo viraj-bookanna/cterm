@@ -127,14 +127,23 @@ def cmd_connect(args: argparse.Namespace) -> int:
     if local_keep_alive:
         runtime.start_keep_alive()
 
-    # attempt 0 is the initial connect; 1..MAX are capped reconnects. Only
+    # Cap is on CONSECUTIVE failures: a successful (re)connect resets the
+    # counter, so long sessions with occasional blips keep working. Only
     # transport drops loop; a clean `exit`/Ctrl-D/Ctrl-C breaks out right away.
     try:
-        for attempt in range(MAX_RECONNECT_ATTEMPTS + 1):
-            if attempt > 0:
+        attempts = 0
+        while True:
+            if attempts > MAX_RECONNECT_ATTEMPTS:
+                err(
+                    f"Giving up after {MAX_RECONNECT_ATTEMPTS} "
+                    "consecutive reconnect failures."
+                )
+                break
+
+            if attempts > 0:
                 log(
                     f"Connection dropped. Reconnecting in {RECONNECT_BACKOFF_SECONDS}s "
-                    f"(attempt {attempt}/{MAX_RECONNECT_ATTEMPTS})... (Ctrl-C to abort)"
+                    f"(attempt {attempts}/{MAX_RECONNECT_ATTEMPTS})... (Ctrl-C to abort)"
                 )
                 time.sleep(RECONNECT_BACKOFF_SECONDS)
                 client.refresh_proxy_token(server_id)
@@ -143,12 +152,16 @@ def cmd_connect(args: argparse.Namespace) -> int:
             try:
                 bridge.connect()
             except (websocket.WebSocketException, OSError, RuntimeError) as exc:
-                if attempt == 0:
+                if attempts == 0:
                     err(f"Could not connect to Colab TTY: {exc}")
                     err("The runtime may still be starting up - try again shortly.")
                     return 1
                 err(f"Reconnect failed: {exc}")
+                attempts += 1
                 continue
+
+            # Successful (re)connect — any prior consecutive failures no longer count.
+            attempts = 0
 
             try:
                 bridge.run()
@@ -157,8 +170,7 @@ def cmd_connect(args: argparse.Namespace) -> int:
 
             if bridge.exit_reason != "dropped":
                 break
-        else:
-            err(f"Giving up after {MAX_RECONNECT_ATTEMPTS} reconnect attempts.")
+            attempts += 1
     finally:
         if local_keep_alive:
             runtime.stop_keep_alive()

@@ -263,13 +263,21 @@ def run_ssh(
 
     rc = 1
     try:
-        # attempt 0 is the initial session; 1..MAX are capped tunnel-drop
-        # reconnects. Snapshot tunnel.dead BEFORE our own close() runs — else
-        # the teardown's own _signal_dead masks a real drop as a clean exit.
-        for attempt in range(MAX_RECONNECT_ATTEMPTS + 1):
-            if attempt > 0:
+        # Cap is on CONSECUTIVE failures: tunnel.open() success resets it.
+        # Snapshot tunnel.dead BEFORE our own close() runs — else the teardown's
+        # own _signal_dead would mask a real drop as a clean exit.
+        attempts = 0
+        while True:
+            if attempts > MAX_RECONNECT_ATTEMPTS:
+                err(
+                    f"Giving up after {MAX_RECONNECT_ATTEMPTS} "
+                    "consecutive reconnect failures."
+                )
+                break
+
+            if attempts > 0:
                 log(
-                    f"Tunnel lost; reopening (attempt {attempt}/"
+                    f"Tunnel lost; reopening (attempt {attempts}/"
                     f"{MAX_RECONNECT_ATTEMPTS})..."
                 )
                 time.sleep(RECONNECT_BACKOFF_SECONDS)
@@ -305,9 +313,13 @@ def run_ssh(
             if not tunnel.open() or tunnel.dead.is_set():
                 tunnel.close()
                 server_sock.close()
-                if attempt == 0:
+                if attempts == 0:
                     return 1
+                attempts += 1
                 continue  # transient open failure; next iteration retries
+
+            # Successful tunnel open — forget prior consecutive failures.
+            attempts = 0
 
             def _accept_loop() -> None:
                 while not stop_event.is_set():
@@ -324,12 +336,6 @@ def run_ssh(
 
             threading.Thread(target=_accept_loop, daemon=True).start()
 
-            if attempt == 0:
-                log(
-                    f"Opening SSH -> root@127.0.0.1 via tunnel on port {local_port}"
-                    + (f" (extra args: {extra})" if extra else "")
-                    + "..."
-                )
             time.sleep(0.3)  # let accept thread settle
 
             tunnel_died = False
@@ -353,9 +359,7 @@ def run_ssh(
                 break
             if not tunnel_died:
                 break  # ssh errored with healthy tunnel → user issue
-            # else: transport drop → next iteration reopens
-        else:
-            err(f"Giving up after {MAX_RECONNECT_ATTEMPTS} reconnect attempts.")
+            attempts += 1  # transport drop → next iter reopens
     finally:
         if tmp_key and os.path.exists(tmp_key):
             try:

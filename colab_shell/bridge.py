@@ -19,6 +19,7 @@ import codecs
 import json
 import os
 import platform
+import re
 import sys
 import threading
 import time
@@ -30,6 +31,27 @@ from .client import ColabClient
 from .constants import HDR_CLIENT_AGENT, HDR_PROXY_TOKEN
 from .tls import make_ssl_context
 from .utils import err, get_terminal_size, log
+
+
+# Terminal-query responses the LOCAL terminal auto-emits in reply to the
+# capability queries tmux / the Colab tty server send on (re)attach. The ESC
+# prefix is invisible, so without stripping they land at the bash prompt as
+# "61;4;6;...c10;rgb:cccc/..." garbage. Deliberately narrow: every pattern
+# requires a CSI private marker or an OSC terminator, so ordinary keystrokes
+# (arrow keys \x1b[A-D, function keys \x1bOP, Alt-letter \x1b<ch>) pass through.
+_TERM_RESPONSE_RE = re.compile(
+    r"\x1b\[[?>=][\d;]*c"                           # DA1/DA2/DA3 response
+    r"|\x1b\[\d+;\d+R"                              # cursor position report
+    r"|\x1b\][\d;]+;[^\x07\x1b]*(?:\x07|\x1b\\)"    # OSC query response
+)
+
+# Self-checks so a future edit can't silently swallow legit keystrokes or
+# leak the exact garbage we're trying to strip.
+assert _TERM_RESPONSE_RE.sub("", "\x1b[A") == "\x1b[A", "arrow key must pass"
+assert _TERM_RESPONSE_RE.sub("", "\x1bOP") == "\x1bOP", "F1 must pass"
+assert _TERM_RESPONSE_RE.sub("", "abc") == "abc", "plain text must pass"
+assert _TERM_RESPONSE_RE.sub("", "\x1b[>61;4;6;7;52c") == "", "DA2 stripped"
+assert _TERM_RESPONSE_RE.sub("", "\x1b]10;rgb:ccc/ccc/ccc\x07") == "", "OSC stripped"
 
 
 class ColabTtyBridge:
@@ -90,6 +112,9 @@ class ColabTtyBridge:
 
     def _send_stdin(self, data: str) -> None:
         if not self.ws:
+            return
+        data = _TERM_RESPONSE_RE.sub("", data)
+        if not data:
             return
         try:
             self.ws.send(json.dumps({"data": data}))
