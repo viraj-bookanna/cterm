@@ -75,8 +75,6 @@ cterm --version        # show version and exit
 - **Full interactive terminal:** arrow-key navigation, command history, and
   line editing work on both Windows and Unix. Terminal resizes propagate to
   the remote PTY automatically.
-- **Clean display:** the tmux status bar is hidden on connect so the session
-  looks and feels like a plain SSH terminal.
 - **Keep-alive:** the runtime is pinged periodically so it won't idle out.
 - **Persistence by default:** disconnecting (including an accidental network
   drop) leaves the runtime running - your work is not destroyed. Pass `--rm`

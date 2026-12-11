@@ -35,19 +35,12 @@ from .utils import err, get_terminal_size, log
 class ColabTtyBridge:
     """Bridges the local terminal to the Colab runtime via /colab/tty."""
 
-    def __init__(
-        self,
-        client: ColabClient,
-        startup_cmds: list[str] | None = None,
-    ) -> None:
+    def __init__(self, client: ColabClient) -> None:
         self.client = client
         self.ws: websocket.WebSocket | None = None
         self.running = False
         # Set by the SIGWINCH handler on Unix; consumed by the main loop.
         self._winch = False
-        # Commands sent to the remote shell after the session is ready.
-        # Fired 1.5 s after the recv loop starts so the shell prompt is up.
-        self._startup_cmds: list[str] = startup_cmds or []
         # How the session ended, so the caller can decide whether to reconnect:
         # "clean"       — remote closed gracefully (user typed exit, Ctrl-D, etc.)
         # "interrupted" — local Ctrl-C / EOF (user wants out)
@@ -127,13 +120,6 @@ class ColabTtyBridge:
                 break
         self.running = False
 
-    def _run_startup(self) -> None:
-        """Send startup commands after a brief delay to let the shell settle."""
-        time.sleep(1.5)
-        for cmd in self._startup_cmds:
-            if self.running:
-                self._send_stdin(cmd)
-
     # -- main loop --------------------------------------------------------
 
     def run(self) -> None:
@@ -172,8 +158,6 @@ class ColabTtyBridge:
         try:
             tty.setraw(fd)
             threading.Thread(target=self._recv_loop, daemon=True).start()
-            if self._startup_cmds:
-                threading.Thread(target=self._run_startup, daemon=True).start()
             while self.running:
                 if self._winch:
                     self._winch = False
@@ -255,8 +239,6 @@ class ColabTtyBridge:
         last_check = time.time()
 
         threading.Thread(target=self._recv_loop, daemon=True).start()
-        if self._startup_cmds:
-            threading.Thread(target=self._run_startup, daemon=True).start()
         try:
             while self.running:
                 now = time.time()

@@ -127,14 +127,6 @@ def cmd_connect(args: argparse.Namespace) -> int:
     if local_keep_alive:
         runtime.start_keep_alive()
 
-    # Startup keystrokes: clean up the tmux bar and clear the screen.
-    # Drive is mounted before the bridge connects (above), so /content/drive
-    # is already present when the shell first appears.
-    startup: list[str] = [
-        "tmux set -g status off 2>/dev/null\r",
-        "clear\r",
-    ]
-
     # attempt 0 is the initial connect; 1..MAX are capped reconnects. Only
     # transport drops loop; a clean `exit`/Ctrl-D/Ctrl-C breaks out right away.
     try:
@@ -147,10 +139,7 @@ def cmd_connect(args: argparse.Namespace) -> int:
                 time.sleep(RECONNECT_BACKOFF_SECONDS)
                 client.refresh_proxy_token(server_id)
 
-            bridge = ColabTtyBridge(
-                client,
-                startup_cmds=startup if attempt == 0 else [],
-            )
+            bridge = ColabTtyBridge(client)
             try:
                 bridge.connect()
             except (websocket.WebSocketException, OSError, RuntimeError) as exc:
